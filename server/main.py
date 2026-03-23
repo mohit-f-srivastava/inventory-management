@@ -120,6 +120,27 @@ class CreatePurchaseOrderRequest(BaseModel):
     expected_delivery_date: str
     notes: Optional[str] = None
 
+class RestockingOrderItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_cost: float
+    line_total: float
+
+class RestockingOrder(BaseModel):
+    id: str
+    items: List[RestockingOrderItem]
+    total_cost: float
+    status: str
+    submitted_date: str
+    expected_delivery: str
+
+class CreateRestockingOrderRequest(BaseModel):
+    items: List[RestockingOrderItem]
+
+# In-memory store for restocking orders (persists for server lifetime)
+restocking_orders: List[dict] = []
+
 # API endpoints
 @app.get("/")
 def root():
@@ -303,6 +324,69 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restocking/recommendations")
+def get_restocking_recommendations():
+    """Return increasing-demand items enriched with unit_cost from inventory, sorted by gap descending"""
+    # Build a SKU -> unit_cost lookup from inventory
+    inventory_costs = {item["sku"]: item["unit_cost"] for item in inventory_items}
+
+    result = []
+    for forecast in demand_forecasts:
+        if forecast.get("trend") != "increasing":
+            continue
+
+        sku = forecast["item_sku"]
+        unit_cost = inventory_costs.get(sku)
+        # Skip items with no inventory record (can't price them)
+        if unit_cost is None:
+            continue
+
+        quantity = forecast["forecasted_demand"] - forecast["current_demand"]
+        if quantity <= 0:
+            continue
+
+        result.append({
+            "sku": sku,
+            "name": forecast["item_name"],
+            "current_demand": forecast["current_demand"],
+            "forecasted_demand": forecast["forecasted_demand"],
+            "quantity": quantity,
+            "unit_cost": unit_cost,
+            "line_total": round(quantity * unit_cost, 2),
+        })
+
+    # Sort by largest gap (quantity to order) first
+    result.sort(key=lambda x: x["quantity"], reverse=True)
+    return result
+
+
+@app.post("/api/restocking-orders", response_model=RestockingOrder)
+def create_restocking_order(request: CreateRestockingOrderRequest):
+    """Submit a restocking order; sets status Pending and delivery to today + 14 days"""
+    from datetime import date, timedelta
+
+    today = date.today()
+    order_id = f"RST-{len(restocking_orders) + 1:04d}"
+    total_cost = round(sum(item.line_total for item in request.items), 2)
+
+    new_order = {
+        "id": order_id,
+        "items": [item.model_dump() for item in request.items],
+        "total_cost": total_cost,
+        "status": "Pending",
+        "submitted_date": today.isoformat(),
+        "expected_delivery": (today + timedelta(days=14)).isoformat(),
+    }
+    restocking_orders.append(new_order)
+    return new_order
+
+
+@app.get("/api/restocking-orders", response_model=List[RestockingOrder])
+def get_restocking_orders():
+    """Return all submitted restocking orders"""
+    return restocking_orders
+
 
 if __name__ == "__main__":
     import uvicorn
